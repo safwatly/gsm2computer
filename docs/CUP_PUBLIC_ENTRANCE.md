@@ -33,6 +33,7 @@ Phone routes, same paths as today:
 - `GET /sms/outbox`
 - `POST /sms/outbox/{id}/ack`
 - `POST /calls`
+- `POST /voicemail`
 - `GET /health`
 
 `session.updated` includes `session.entrance` (`public` or `tailscale`). `/health` reports the live call as `call.path` and `call.entrance` with those two values, and the WebSocket route as `call.route`. Stored call records use `path`.

@@ -29,6 +29,7 @@ import com.gsm2computer.bridge.bridge.CallOrchestrator
 import com.gsm2computer.bridge.config.HubControlInjector
 import com.gsm2computer.bridge.gsm.GsmCallManager
 import com.gsm2computer.bridge.sms.SmsOutboxPoller
+import com.gsm2computer.bridge.voicemail.VoicemailWorker
 import kotlin.concurrent.thread
 
 /**
@@ -139,6 +140,7 @@ class GatewayService : Service() {
         acquireLocks()
 
         startOutboxPoller()
+        VoicemailWorker.start(this)
 
         thread(name = "bridge-init") {
             forceAllowRecordAudio()
@@ -361,6 +363,7 @@ class GatewayService : Service() {
     private fun stopGateway() {
         if (stopped) return
         stopped = true
+        VoicemailWorker.stop()
         outboxGeneration++
         onlineSince = 0L
         orchestrator?.stop()

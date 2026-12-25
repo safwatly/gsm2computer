@@ -74,6 +74,11 @@ from grokbot_transcript import (
     pointer_or_aborted,
     save_transcript_result,
 )
+from voicemail import (
+    MAX_VOICEMAIL_BODY_BYTES,
+    SERVICE as voicemail_service,
+    VOICEMAIL_BODY_TIMEOUT_S,
+)
 from grokbot_voice import (
     GROKBOT_MIC_SINK,
     GROKBOT_MIC_SOURCE,
@@ -301,10 +306,14 @@ def content_length_header(headers: dict) -> int:
     return int(raw)
 
 
-async def read_http_body(reader: asyncio.StreamReader, length: int) -> bytes:
+async def read_http_body(
+    reader: asyncio.StreamReader,
+    length: int,
+    timeout_s: Optional[float] = None,
+) -> bytes:
     if length <= 0:
         return b""
-    timeout = _http_timeout("GSM2COMPUTER_HTTP_BODY_TIMEOUT_S", 15.0)
+    timeout = timeout_s if timeout_s is not None else _http_timeout("GSM2COMPUTER_HTTP_BODY_TIMEOUT_S", 15.0)
     try:
         return await asyncio.wait_for(reader.readexactly(length), timeout)
     except asyncio.TimeoutError as exc:
@@ -2959,6 +2968,12 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
         await writer.wait_closed()
         return
     body_limit = MAX_PUBLIC_HTTP_BODY_BYTES if entrance.name == ENTRANCE_PUBLIC else MAX_HTTP_BODY_BYTES
+    body_timeout = None
+    if method == "POST" and path_only == "/voicemail":
+        # Phone recordings are larger than SMS/call reports. Other public
+        # routes keep the 64 KiB cap.
+        body_limit = MAX_VOICEMAIL_BODY_BYTES
+        body_timeout = VOICEMAIL_BODY_TIMEOUT_S
     if length > body_limit:
         writer.write(json_response(413, {"ok": False, "error": "body too large"}))
         await writer.drain()
@@ -2966,7 +2981,7 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
         await writer.wait_closed()
         return
     try:
-        body = await read_http_body(reader, length)
+        body = await read_http_body(reader, length, timeout_s=body_timeout)
     except HttpRequestError as exc:
         writer.write(json_response(exc.status, {"ok": False, "error": str(exc)}))
         await writer.drain()
@@ -3013,6 +3028,10 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                 body["open_call_tap"] = open_call_tap
             if last_assistant_silent:
                 body["assistant_silent"] = last_assistant_silent
+            try:
+                body["voicemail"] = voicemail_service.snapshot()
+            except Exception as exc:
+                body["voicemail"] = {"error": str(exc)}
             if OPENCLAW_TALK_MODE == "webrtc-ui" and get_talk_ui is not None:
                 try:
                     body["talk"] = talk_status_for_health()
@@ -3020,6 +3039,13 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                 except Exception as exc:
                     body["talk"] = {"error": str(exc)}
             writer.write(json_response(200, body))
+        elif method == "POST" and path_only == "/voicemail":
+            result = voicemail_service.handle_http(
+                headers,
+                body,
+                device_id=decision.device_id or "",
+            )
+            writer.write(json_response(result.status, result.body))
         elif method == "POST" and path_only == "/token":
             expires = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
             writer.write(
@@ -3235,6 +3261,10 @@ async def main() -> None:
     if not servers:
         raise SystemExit("no listen socket could be bound")
     asyncio.create_task(_reap_stuck_call_slot())
+    try:
+        await voicemail_service.start()
+    except Exception:
+        LOG.warning("voicemail delivery loop did not start", exc_info=True)
     if OPENCLAW_TALK_MODE == "webrtc-ui" and get_talk_ui is not None:
         try:
             talk_status_for_health()
