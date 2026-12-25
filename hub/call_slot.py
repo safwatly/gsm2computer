@@ -317,6 +317,8 @@ class CallSlot:
                 if "max_outq" in dl:
                     out["max_outq"] = dl.get("max_outq")
                     out["stall_count"] = dl.get("stall_count")
+                if "downlink_send" in dl:
+                    out["downlink_send"] = dl.get("downlink_send")
             except Exception:
                 pass
         return out
