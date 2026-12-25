@@ -50,6 +50,7 @@ _PUBLIC_HTTP = {
     ("POST", "/sms"),
     ("GET", "/sms/outbox"),
     ("POST", "/calls"),
+    ("POST", "/voicemail"),
 }
 
 

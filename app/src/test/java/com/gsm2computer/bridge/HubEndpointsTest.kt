@@ -60,6 +60,13 @@ class HubEndpointsTest {
     }
 
     @Test
+    fun voicemailUrlAppendsVoicemailPath() {
+        assertEquals("$hub/voicemail", HubEndpoints.voicemailUrl("$hub/"))
+        assertEquals("https://gsm.ta3leam.com/voicemail", HubEndpoints.voicemailUrl("https://gsm.ta3leam.com/"))
+        assertEquals("", HubEndpoints.voicemailUrl(""))
+    }
+
+    @Test
     fun webSocketUrlRewritesHttpToWs() {
         assertEquals("ws://hub.mining-ling.ts.net:8787", HubEndpoints.webSocketUrl(hub))
     }

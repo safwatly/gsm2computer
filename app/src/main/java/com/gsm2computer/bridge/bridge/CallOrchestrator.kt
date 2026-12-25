@@ -18,6 +18,15 @@ import com.gsm2computer.bridge.realtime.HubStreamClient
 import com.gsm2computer.bridge.rtp.MediaTransport
 import com.gsm2computer.bridge.rtp.RtpPacket
 import com.gsm2computer.bridge.rtp.RtpSession
+import com.gsm2computer.bridge.voicemail.VoicemailQueue
+import com.gsm2computer.bridge.voicemail.VoicemailRecorder
+import com.gsm2computer.bridge.voicemail.VoicemailWorker
+import com.gsm2computer.bridge.voicemail.WavReader
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 
 /**
  * Bridges GSM call audio to a remote hub over WebSocket ([MediaTransport]).
@@ -38,6 +47,11 @@ class CallOrchestrator(
     private var callTrace: CallTraceSampler? = null
     @Volatile private var streamBridgePending = false
     @Volatile private var lastStateChangeTime = 0L
+    @Volatile private var activeVoicemail: VoicemailRecorder? = null
+    @Volatile private var voicemailCallId = ""
+    @Volatile private var voicemailStartedAtMs = 0L
+    @Volatile private var voicemailNumber = ""
+    @Volatile private var voicemailWav: File? = null
     @Volatile private var traceTelecomState: String = ""
     @Volatile private var traceDisconnect: String = ""
 
@@ -106,6 +120,7 @@ class CallOrchestrator(
         }
         bridgeState = BridgeState.GSM_DIALING
         lastStateChangeTime = System.currentTimeMillis()
+        voicemailNumber = number
         traceTelecomState = "DIALING"
         beginCallTrace()
         listener?.onStateChanged(bridgeState, "Dialing $number")
@@ -137,6 +152,7 @@ class CallOrchestrator(
 
         bridgeState = BridgeState.GSM_RINGING
         activeGsmCall = call
+        voicemailNumber = number
         lastStateChangeTime = System.currentTimeMillis()
         noteTelecom(call)
         beginCallTrace()
@@ -194,6 +210,10 @@ class CallOrchestrator(
 
     private fun startStreamBridge() {
         val cfg = resolveConfig()
+        if (cfg.voicemailMode) {
+            startVoicemailBridge()
+            return
+        }
         val endpoints = cfg.endpoints.ifEmpty {
             listOf(HubEndpoint(HubEndpoints.OPENAI_REALTIME_WS))
         }
@@ -279,6 +299,82 @@ class CallOrchestrator(
         activeSession = session
     }
 
+    private fun startVoicemailBridge() {
+        forceAllowRecordAudio()
+        if (GsmCallManager.suppressesVoiceCapture()) {
+            val line = GsmCallManager.injectPolicy.captureDisabledLog()
+            Log.i(TAG, line)
+            listener?.onStreamStats(line)
+        } else {
+            val guard = MicIsolationGuard(context, GsmCallManager.profile)
+            when (val iso = guard.verify { msg -> listener?.onStreamStats(msg) }) {
+                is MicIsolationGuard.MicIsolationResult.NotIsolated -> {
+                    val err = "Mic not isolated (${"%.1f".format(iso.rmsDb)} dBFS)"
+                    listener?.onError(err)
+                    tearDown(err)
+                    return
+                }
+                MicIsolationGuard.MicIsolationResult.Isolated -> { }
+            }
+        }
+        val started = System.currentTimeMillis()
+        val stamp = SimpleDateFormat("yyyyMMdd'T'HHmmss'Z'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }.format(Date(started))
+        val callId = VoicemailQueue.sanitize("vm-$stamp")
+        val queue = VoicemailWorker.queueFor(context)
+        val dir = queue.prepare(
+            callId,
+            started,
+            voicemailNumber,
+            Build.MODEL.replace(" ", "-"),
+        )
+        val wav = File(dir, VoicemailQueue.WAV_NAME)
+        val recorder = VoicemailRecorder(wav)
+        recorder.start()
+        activeVoicemail = recorder
+        voicemailCallId = callId
+        voicemailStartedAtMs = started
+        voicemailWav = wav
+        if (bridgeState == BridgeState.IDLE || bridgeState == BridgeState.TEARING_DOWN) {
+            recorder.stop()
+            return
+        }
+        bridgeState = BridgeState.BRIDGED
+        listener?.onStateChanged(bridgeState, "Recording voicemail")
+        Log.i(TAG, "Voicemail record-then-upload started callId=$callId")
+    }
+
+    private fun finishVoicemail() {
+        val recorder = activeVoicemail
+        val wav = voicemailWav
+        val callId = voicemailCallId
+        val started = voicemailStartedAtMs
+        activeVoicemail = null
+        voicemailWav = null
+        voicemailCallId = ""
+        voicemailStartedAtMs = 0L
+        if (recorder == null || wav == null || callId.isBlank()) return
+        try {
+            recorder.stop()
+        } catch (e: Exception) {
+            Log.w(TAG, "voicemail stop: ${e.message}")
+        }
+        val duration = if (started > 0L) {
+            ((System.currentTimeMillis() - started) / 1000L).coerceAtLeast(WavReader.durationSec(wav))
+        } else {
+            WavReader.durationSec(wav)
+        }
+        Thread({
+            try {
+                VoicemailWorker.finishRecording(context, callId, wav, duration)
+                listener?.onStreamStats("Voicemail queued $callId ${duration}s")
+            } catch (e: Exception) {
+                Log.e(TAG, "voicemail finish failed: ${e.message}")
+            }
+        }, "Voicemail-Finish").start()
+    }
+
     private fun gsmCallState(): Int? {
         val call = activeGsmCall ?: return null
         return try {
@@ -327,6 +423,7 @@ class CallOrchestrator(
         streamBridgePending = false
 
         try {
+            finishVoicemail()
             activeSession?.stop()
             activeSession = null
             activeClient = null
@@ -446,6 +543,7 @@ class CallOrchestrator(
         if (GsmCallManager.isMotoProfile()) GsmCallManager.restoreBridgedAudio("force-reset")
         lastLink = activeClient?.currentLink() ?: lastLink
         try {
+            finishVoicemail()
             activeSession?.stop()
         } catch (_: Exception) {}
         GsmCallManager.releaseInjectPolicy()
