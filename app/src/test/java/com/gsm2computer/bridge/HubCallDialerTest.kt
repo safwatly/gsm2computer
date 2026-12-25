@@ -29,10 +29,12 @@ class HubCallDialerTest {
         server.start()
         try {
             server.enqueue(MockResponse().setBody("""{"value":"hub-token","model":"hub"}"""))
-            val opened = AtomicBoolean(false)
+            // Client dial() returns after OkHttp onOpen. The mock server
+            // listener can still be a few milliseconds behind that.
+            val opened = CountDownLatch(1)
             server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
-                    opened.set(true)
+                    opened.countDown()
                 }
             }))
             val dialer = dialer()
@@ -55,7 +57,7 @@ class HubCallDialerTest {
             assertEquals("hub-session", socketCall.getHeader(HubEndpoints.CALL_SESSION_HEADER))
             assertEquals("Bearer hub-token", socketCall.getHeader("Authorization"))
             assertTrue(socketCall.path == "/" || socketCall.path == "")
-            assertTrue(opened.get())
+            assertTrue(opened.await(2, TimeUnit.SECONDS))
         } finally {
             server.shutdown()
         }
