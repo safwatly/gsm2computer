@@ -156,6 +156,7 @@ class SettingsFragment : Fragment() {
         val etModel = view.findViewById<EditText>(R.id.etStreamModel)
         val etVoice = view.findViewById<EditText>(R.id.etStreamVoice)
         val cbAutoconnect = view.findViewById<CheckBox>(R.id.cbAutoconnect)
+        val cbVoicemailMode = view.findViewById<CheckBox>(R.id.cbVoicemailMode)
         val btnLoadConfig = view.findViewById<Button>(R.id.btnLoadConfig)
 
         fun updateOpenAiVisibility() {
@@ -173,6 +174,7 @@ class SettingsFragment : Fragment() {
         etModel.setText(cfg.streamModel)
         etVoice.setText(cfg.streamVoice)
         cbAutoconnect.isChecked = cfg.autoconnect
+        cbVoicemailMode.isChecked = cfg.voicemailMode
         updateOpenAiVisibility()
 
         btnLoadConfig.setOnClickListener {
@@ -192,6 +194,7 @@ class SettingsFragment : Fragment() {
                 val model = etModel.text.toString().trim()
                 val voice = etVoice.text.toString().trim()
                 val autoconnect = cbAutoconnect.isChecked
+                val voicemailMode = cbVoicemailMode.isChecked
                 val appContext = activity.applicationContext
                 val bridgeRunning = vm.gatewayRunning.value == true
                 thread(name = "hub-url-ui") {
@@ -208,6 +211,7 @@ class SettingsFragment : Fragment() {
                         .putString(BridgeConfig.KEY_STREAM_MODEL, model)
                         .putString(BridgeConfig.KEY_STREAM_VOICE, voice)
                         .putBoolean(BridgeConfig.KEY_AUTOCONNECT, autoconnect)
+                        .putBoolean(BridgeConfig.KEY_VOICEMAIL_MODE, voicemailMode)
                         .putBoolean(
                             BridgeConfig.KEY_STREAM_ENABLED,
                             hubUrl.isNotBlank() || tokenUrl.isNotBlank(),
@@ -271,6 +275,9 @@ class SettingsFragment : Fragment() {
                 }
                 if (json.has("autoconnect")) {
                     editor.putBoolean(BridgeConfig.KEY_AUTOCONNECT, json.getBoolean("autoconnect"))
+                }
+                if (json.has("voicemail_mode")) {
+                    editor.putBoolean(BridgeConfig.KEY_VOICEMAIL_MODE, json.getBoolean("voicemail_mode"))
                 }
                 editor.apply()
                 Toast.makeText(requireContext(), "Config loaded successfully", Toast.LENGTH_SHORT).show()

@@ -146,6 +146,12 @@ object HubEndpoints {
         return if (hub.isEmpty()) "" else "$hub/calls"
     }
 
+    /** Record-then-upload voicemail ingest: `{hub}/voicemail`. */
+    fun voicemailUrl(hubControlUrl: String): String {
+        val hub = normalizeBase(hubControlUrl)
+        return if (hub.isEmpty()) "" else "$hub/voicemail"
+    }
+
     /**
      * WebSocket origin. Custom hub → `http`/`https` rewritten to `ws`/`wss`.
      * OpenAI fallback when hub URL is blank.

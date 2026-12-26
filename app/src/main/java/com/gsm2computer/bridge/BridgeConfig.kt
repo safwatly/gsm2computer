@@ -25,8 +25,12 @@ object BridgeConfig {
     const val KEY_STREAM_VOICE = "stream_voice"
     const val KEY_HUB_OWNED_SESSION = "hub_owned_session"
     const val KEY_HUB_LINK_GRACE_MS = "hub_link_grace_ms"
+    const val KEY_VOICEMAIL_MODE = "voicemail_mode"
+    const val KEY_VOICEMAIL_RETENTION_DAYS = "voicemail_retention_days"
 
     const val DEFAULT_AUTOCONNECT = true
+    const val DEFAULT_VOICEMAIL_MODE = false
+    const val DEFAULT_VOICEMAIL_RETENTION_DAYS = 30
     val defaultStreamEnabled: Boolean get() = BuildConfig.DEFAULT_STREAM_ENABLED
     val defaultHubControlUrl: String get() = BuildConfig.DEFAULT_HUB_CONTROL_URL
     val defaultStreamTokenUrl: String get() = BuildConfig.DEFAULT_STREAM_TOKEN_URL
@@ -107,6 +111,22 @@ object BridgeConfig {
             .coerceIn(0L, 180_000L)
     }
 
+    fun resolveVoicemailMode(prefs: SharedPreferences): Boolean =
+        if (prefs.contains(KEY_VOICEMAIL_MODE)) {
+            prefs.getBoolean(KEY_VOICEMAIL_MODE, DEFAULT_VOICEMAIL_MODE)
+        } else {
+            DEFAULT_VOICEMAIL_MODE
+        }
+
+    fun resolveVoicemailRetentionDays(prefs: SharedPreferences): Int {
+        val stored = if (prefs.contains(KEY_VOICEMAIL_RETENTION_DAYS)) {
+            prefs.getInt(KEY_VOICEMAIL_RETENTION_DAYS, DEFAULT_VOICEMAIL_RETENTION_DAYS)
+        } else {
+            DEFAULT_VOICEMAIL_RETENTION_DAYS
+        }
+        return stored.coerceIn(1, 365)
+    }
+
     fun resolveHubOwnedSession(prefs: SharedPreferences): Boolean {
         val stored = if (prefs.contains(KEY_HUB_OWNED_SESSION)) {
             prefs.getBoolean(KEY_HUB_OWNED_SESSION, true)
@@ -130,6 +150,8 @@ object BridgeConfig {
         val streamVoice: String,
         val hubOwnedSession: Boolean,
         val hubLinkGraceMs: Long,
+        val voicemailMode: Boolean,
+        val voicemailRetentionDays: Int,
     )
 
     fun resolve(prefs: SharedPreferences): Resolved = Resolved(
@@ -142,5 +164,7 @@ object BridgeConfig {
         streamVoice = resolveStreamVoice(prefs),
         hubOwnedSession = resolveHubOwnedSession(prefs),
         hubLinkGraceMs = resolveHubLinkGraceMs(prefs),
+        voicemailMode = resolveVoicemailMode(prefs),
+        voicemailRetentionDays = resolveVoicemailRetentionDays(prefs),
     )
 }

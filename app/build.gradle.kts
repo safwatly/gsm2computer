@@ -38,13 +38,13 @@ android {
         applicationId = "com.gsm2computer.bridge"
         minSdk = 26
         targetSdk = 34
-        // versionCode 355 (after 331–354): an ACTIVE call races
-        // wss://gsm.ta3leam.com and ws://100.113.222.47:8787 with a 6s
-        // attempt budget and keeps the first socket that owns its handshake.
-        // Retries continue only while the hub transport is still dialing.
-        // A code-1000 close, stop(), or exhausted retries tear the bridge down.
-        versionCode = 355
-        versionName = "0.2.16"
+        // versionCode 356 (after 331–355): opt-in voicemail mode records the
+        // caller locally, compresses to Opus when the encoder exists, and
+        // uploads to POST /voicemail with retry. Live WebSocket bridging stays
+        // the default when the checkbox is off. versionCode 355 (after 331–354)
+        // raced the public and Tailscale hub sockets.
+        versionCode = 356
+        versionName = "0.2.17"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

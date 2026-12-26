@@ -150,6 +150,7 @@ class TokenUnitTests(unittest.TestCase):
         self.assertTrue(public_route_allowed("GET", "/health", {}))
         self.assertTrue(public_route_allowed("GET", "/sms/outbox", {}))
         self.assertTrue(public_route_allowed("POST", "/sms/outbox/abc/ack", {}))
+        self.assertTrue(public_route_allowed("POST", "/voicemail", {}))
         self.assertTrue(public_route_allowed("GET", "/", ws))
         self.assertFalse(public_route_allowed("GET", "/loopback", ws))
         self.assertFalse(public_route_allowed("GET", "/e2e-test", ws))
