@@ -32,10 +32,12 @@ from voicemail import (  # noqa: E402
     VoicemailService,
     VoicemailStore,
     attach_argv,
+    backoff_for_attempt,
     caption_for,
     deliver_one,
     handle_upload,
     parse_multipart,
+    retry_delay_remaining,
 )
 
 _HUB_SPEC = importlib.util.spec_from_file_location("gsm2computer_hub_voicemail", HUB_DIR / "hub.py")
@@ -287,13 +289,69 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["retry"])
         self.assertEqual(self.store.get("del-1")["delivery"], "retry")
 
-    async def test_bad_file_is_not_retried_forever(self) -> None:
+    async def test_outdated_grokcdp_exit_2_is_retryable(self) -> None:
         async def runner(args, timeout_s):
-            return {"rc": 2, "json": {"ok": False}, "ms": 1, "error": "bad file"}
+            return {"rc": 2, "json": {"ok": False}, "ms": 1, "error": "unknown command attach"}
+
+        result = await deliver_one(self.store, "del-1", runner=runner)
+        self.assertTrue(result["retry"])
+        self.assertEqual(self.store.get("del-1")["delivery"], "retry")
+        self.assertEqual(self.store.get("del-1")["failure_kind"], "temporary")
+
+    async def test_missing_grokcdp_exit_127_is_retryable(self) -> None:
+        async def runner(args, timeout_s):
+            return {"rc": 127, "json": None, "ms": 0, "error": "No such file or directory"}
+
+        result = await deliver_one(self.store, "del-1", runner=runner)
+        self.assertTrue(result["retry"])
+        self.assertEqual(self.store.get("del-1")["delivery"], "retry")
+
+    async def test_live_voice_busy_exit_5_is_retryable(self) -> None:
+        async def runner(args, timeout_s):
+            return {"rc": 5, "json": {"ok": False, "error": "live voice on"}, "ms": 2, "error": "live voice on"}
+
+        result = await deliver_one(self.store, "del-1", runner=runner)
+        self.assertTrue(result["retry"])
+        self.assertEqual(self.store.get("del-1")["delivery"], "retry")
+
+    async def test_temporary_failure_stays_retryable_after_many_attempts(self) -> None:
+        self.store.mark("del-1", attempts=12, delivery="retry")
+
+        async def runner(args, timeout_s):
+            return {"rc": 5, "json": {"ok": False}, "ms": 1, "error": "live voice on"}
+
+        result = await deliver_one(self.store, "del-1", runner=runner)
+        self.assertTrue(result["retry"])
+        item = self.store.get("del-1")
+        self.assertEqual(item["delivery"], "retry")
+        self.assertEqual(item["attempts"], 13)
+        self.assertEqual(backoff_for_attempt(13), 60.0)
+        self.assertEqual(backoff_for_attempt(40), 60.0)
+
+    async def test_missing_stored_file_is_permanent(self) -> None:
+        item = self.store.get("del-1")
+        Path(item["path"]).unlink()
+
+        async def runner(args, timeout_s):
+            raise AssertionError("attach must not run when the stored file is gone")
 
         result = await deliver_one(self.store, "del-1", runner=runner)
         self.assertFalse(result["retry"])
-        self.assertEqual(self.store.get("del-1")["delivery"], "failed")
+        stored = self.store.get("del-1")
+        self.assertEqual(stored["delivery"], "failed")
+        self.assertEqual(stored["failure_kind"], "permanent")
+        self.assertEqual(stored["last_error"], "recording file missing")
+
+    def test_retry_delay_uses_elapsed_backoff(self) -> None:
+        remaining = retry_delay_remaining(
+            {
+                "delivery": "retry",
+                "attempts": 1,
+                "last_attempt_at": "2020-01-01T00:00:00Z",
+            },
+            now=time.time(),
+        )
+        self.assertEqual(remaining, 0.0)
 
     def test_attach_argv_matches_cli_contract(self) -> None:
         argv = attach_argv("cup", "/tmp/clip.opus", "hello")
@@ -430,5 +488,121 @@ class ServiceQueueTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(second.status, 200)
             await asyncio.sleep(0.1)
             self.assertEqual(calls["n"], 1)
+        finally:
+            await service.stop()
+
+    async def test_startup_recovers_failed_temporary_delivery(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="gsm-vm-recover-"))
+        store = VoicemailStore(root)
+        store.store_upload(
+            call_id="recover-temp",
+            audio=AUDIO,
+            filename="clip.opus",
+            content_type="audio/ogg",
+            timestamp="2026-12-25T03:00:00Z",
+            duration_sec=8,
+            device_id=DEVICE,
+        )
+        store.mark(
+            "recover-temp",
+            delivery="failed",
+            attempts=12,
+            last_rc=5,
+            last_error="live voice on",
+            last_attempt_at="2020-01-01T00:00:00Z",
+        )
+        store.store_upload(
+            call_id="already-delivered",
+            audio=AUDIO,
+            filename="clip.opus",
+            content_type="audio/ogg",
+            timestamp="2026-12-25T03:00:00Z",
+            duration_sec=4,
+            device_id=DEVICE,
+        )
+        store.mark("already-delivered", delivery="delivered", delivered_at="2026-12-25T03:01:00Z")
+        store.store_upload(
+            call_id="missing-file",
+            audio=AUDIO,
+            filename="clip.opus",
+            content_type="audio/ogg",
+            timestamp="2026-12-25T03:00:00Z",
+            duration_sec=4,
+            device_id=DEVICE,
+        )
+        missing = store.get("missing-file")
+        Path(missing["path"]).unlink()
+        store.mark(
+            "missing-file",
+            delivery="failed",
+            failure_kind="permanent",
+            last_error="recording file missing",
+        )
+
+        delivered: list[str] = []
+
+        async def runner(args, timeout_s):
+            delivered.append(Path(args[2]).parent.name)
+            return {"rc": 0, "json": {"ok": True}, "ms": 1, "error": None}
+
+        service = VoicemailService(store)
+        service.set_runner(runner)
+        await service.start()
+        try:
+            for _ in range(40):
+                item = store.get("recover-temp")
+                if item and item.get("delivery") == "delivered":
+                    break
+                await asyncio.sleep(0.05)
+            self.assertEqual(store.get("recover-temp")["delivery"], "delivered")
+            self.assertEqual(store.get("already-delivered")["delivery"], "delivered")
+            self.assertEqual(store.get("missing-file")["delivery"], "failed")
+            self.assertEqual(delivered, ["recover-temp"])
+        finally:
+            await service.stop()
+
+    async def test_reupload_requeues_failed_temporary_delivery(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="gsm-vm-requeue-"))
+        store = VoicemailStore(root)
+        service = VoicemailService(store)
+        ready = {"ok": False}
+        calls = {"n": 0}
+
+        async def runner(args, timeout_s):
+            calls["n"] += 1
+            if not ready["ok"]:
+                return {"rc": 127, "json": None, "ms": 0, "error": "grokcdp missing"}
+            return {"rc": 0, "json": {"ok": True}, "ms": 1, "error": None}
+
+        service.set_runner(runner)
+        await service.start()
+        try:
+            body, ctype = _multipart({"call_id": "requeue-1", "duration_sec": "2"}, "a.ogg", AUDIO)
+            first = service.handle_http({"content-type": ctype}, body, device_id=DEVICE)
+            self.assertEqual(first.status, 201)
+            for _ in range(40):
+                item = store.get("requeue-1")
+                if item and item.get("delivery") == "retry" and calls["n"] >= 1:
+                    break
+                await asyncio.sleep(0.05)
+            store.mark(
+                "requeue-1",
+                delivery="failed",
+                last_rc=127,
+                last_error="grokcdp missing",
+                last_attempt_at="2020-01-01T00:00:00Z",
+            )
+            ready["ok"] = True
+            second = service.handle_http({"content-type": ctype}, body, device_id=DEVICE)
+            self.assertEqual(second.status, 200)
+            self.assertTrue(second.body["duplicate"])
+            self.assertEqual(second.body["delivery"], "retry")
+            for _ in range(40):
+                item = store.get("requeue-1")
+                if item and item.get("delivery") == "delivered":
+                    break
+                await asyncio.sleep(0.05)
+            self.assertEqual(store.get("requeue-1")["delivery"], "delivered")
+            self.assertGreaterEqual(calls["n"], 2)
         finally:
             await service.stop()

@@ -79,6 +79,43 @@ object WavReader {
         return WavPcm(sampleRate, pcm)
     }
 
+    /**
+     * A killed recorder leaves a 44-byte zero header in front of PCM.
+     * Rewrite a 16 kHz mono header so the partial clip can be uploaded.
+     */
+    fun repairPartialHeader(file: File, sampleRate: Int = 16000): Boolean {
+        if (!file.isFile || file.length() <= 44L) return false
+        val header = ByteArray(4)
+        file.inputStream().use { input ->
+            if (input.read(header) < 4) return false
+        }
+        if (String(header) == "RIFF") return true
+        val dataBytes = (file.length() - 44L).toInt()
+        if (dataBytes <= 0) return false
+        val raf = RandomAccessFile(file, "rw")
+        try {
+            val buf = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+            buf.put("RIFF".toByteArray())
+            buf.putInt(36 + dataBytes)
+            buf.put("WAVE".toByteArray())
+            buf.put("fmt ".toByteArray())
+            buf.putInt(16)
+            buf.putShort(1)
+            buf.putShort(1)
+            buf.putInt(sampleRate)
+            buf.putInt(sampleRate * 2)
+            buf.putShort(2)
+            buf.putShort(16)
+            buf.put("data".toByteArray())
+            buf.putInt(dataBytes)
+            raf.seek(0)
+            raf.write(buf.array())
+        } finally {
+            raf.close()
+        }
+        return true
+    }
+
     fun durationSec(file: File): Long {
         if (!file.isFile || file.length() < 44L) return 0L
         return try {

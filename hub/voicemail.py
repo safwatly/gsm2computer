@@ -55,9 +55,19 @@ MAX_VOICEMAIL_BODY_BYTES = MAX_VOICEMAIL_BYTES + 64 * 1024
 VOICEMAIL_BODY_TIMEOUT_S = 120.0
 INDEX_NAME = "index.json"
 META_NAME = "meta.json"
-RETRYABLE_ATTACH_RC = frozenset({1, 3, 4, 5, 124})
-MAX_DELIVER_ATTEMPTS = 12
+# Attach CLI failures stay retryable: live voice busy, lock busy, CDP down,
+# timeout, a missing binary (127), and an outdated grokcdp without attach (2).
+# Permanent delivery failure is reserved for a missing, empty, or unreadable
+# stored recording.
+RETRYABLE_ATTACH_RC = frozenset({1, 2, 3, 4, 5, 124, 127})
 DELIVER_BACKOFF_S = (2.0, 4.0, 8.0, 16.0, 30.0, 60.0)
+PERMANENT_FILE_ERRORS = frozenset(
+    {
+        "recording file missing",
+        "recording file empty",
+        "recording file unreadable",
+    }
+)
 
 AttachRunner = Callable[[list[str], float], dict[str, Any]]
 
@@ -247,7 +257,7 @@ class VoicemailStore:
         recs = self.load_index().get("recordings") or {}
         pending = []
         for item in recs.values():
-            if isinstance(item, dict) and item.get("delivery") in ("pending", "retry"):
+            if isinstance(item, dict) and delivery_needs_retry(item):
                 pending.append(dict(item))
         pending.sort(key=lambda row: str(row.get("stored_at") or ""))
         return pending
@@ -314,13 +324,26 @@ class VoicemailStore:
         with self._thread_lock:
             existing = self.get(call_id)
             if existing:
+                delivery = existing.get("delivery")
+                if deliver_enabled() and delivery_needs_retry(existing) and delivery != "pending":
+                    existing["delivery"] = "retry"
+                    existing["failure_kind"] = "temporary"
+                    index = self.load_index()
+                    index.setdefault("recordings", {})[call_id] = existing
+                    self.save_index(index)
+                    folder = self.recording_dir(call_id)
+                    meta_path = folder / META_NAME
+                    if meta_path.is_file() or folder.is_dir():
+                        folder.mkdir(parents=True, exist_ok=True)
+                        meta_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+                    delivery = "retry"
                 return UploadResult(
                     200,
                     {
                         "ok": True,
                         "duplicate": True,
                         "call_id": call_id,
-                        "delivery": existing.get("delivery"),
+                        "delivery": delivery,
                         "sha256": existing.get("sha256"),
                     },
                 )
@@ -421,6 +444,42 @@ class VoicemailStore:
                     if child.name not in removed:
                         removed.append(child.name)
         return removed
+
+
+def stored_recording_problem(item: Mapping[str, Any]) -> Optional[str]:
+    """Return a permanent file error, or None when the stored clip can be retried."""
+    path = str(item.get("path") or "")
+    if not path:
+        return "recording file missing"
+    audio = Path(path)
+    if not audio.is_file():
+        return "recording file missing"
+    try:
+        size = audio.stat().st_size
+    except OSError:
+        return "recording file unreadable"
+    if size <= 0:
+        return "recording file empty"
+    try:
+        with audio.open("rb") as handle:
+            handle.read(1)
+    except OSError:
+        return "recording file unreadable"
+    return None
+
+
+def delivery_needs_retry(item: Mapping[str, Any]) -> bool:
+    """True when this recording should still be attached."""
+    state = str(item.get("delivery") or "pending")
+    if state in ("pending", "retry"):
+        return True
+    if state != "failed":
+        return False
+    if str(item.get("failure_kind") or "") == "permanent":
+        return False
+    if str(item.get("last_error") or "") in PERMANENT_FILE_ERRORS:
+        return False
+    return stored_recording_problem(item) is None
 
 
 def _parse_stored_at(raw: Any) -> Optional[float]:
@@ -585,10 +644,16 @@ async def deliver_one(
     if item.get("delivery") == "delivered":
         return {"ok": True, "duplicate": True, "call_id": call_id, "delivery": "delivered"}
     path = str(item.get("path") or "")
-    if not path or not Path(path).is_file():
-        store.mark(call_id, delivery="failed", last_error="recording file missing")
-        LOG.error("voicemail delivery missing file call_id=%s path=%s", call_id, path)
-        return {"ok": False, "error": "recording file missing", "call_id": call_id}
+    problem = stored_recording_problem(item)
+    if problem:
+        store.mark(
+            call_id,
+            delivery="failed",
+            failure_kind="permanent",
+            last_error=problem,
+        )
+        LOG.error("voicemail delivery %s call_id=%s path=%s", problem, call_id, path)
+        return {"ok": False, "error": problem, "call_id": call_id, "retry": False}
     bot = voicemail_bot()
     text = caption_for(item)
     argv = attach_argv(bot, path, text)
@@ -611,9 +676,17 @@ async def deliver_one(
         LOG.info("voicemail delivered call_id=%s bot=%s ms=%s", call_id, bot, result.get("ms"))
         return {"ok": True, "call_id": call_id, "delivery": "delivered", "attach": result}
     error = str(result.get("error") or f"exit {rc}")
-    retryable = rc in RETRYABLE_ATTACH_RC and attempts < MAX_DELIVER_ATTEMPTS
-    state = "retry" if retryable else "failed"
-    store.mark(call_id, delivery=state, last_error=error, last_rc=rc)
+    # Keep retrying attach failures for the retention window. A later hub
+    # restart, grokcdp install, or the end of a live call can still succeed.
+    retryable = True
+    state = "retry"
+    store.mark(
+        call_id,
+        delivery=state,
+        failure_kind="temporary",
+        last_error=error,
+        last_rc=rc,
+    )
     LOG.warning(
         "voicemail attach failed call_id=%s rc=%s retry=%s error=%s",
         call_id,
@@ -636,6 +709,19 @@ def backoff_for_attempt(attempts: int) -> float:
         return DELIVER_BACKOFF_S[0]
     index = min(attempts - 1, len(DELIVER_BACKOFF_S) - 1)
     return DELIVER_BACKOFF_S[index]
+
+
+def retry_delay_remaining(item: Mapping[str, Any], now: Optional[float] = None) -> float:
+    """Seconds still to wait before the next attach attempt."""
+    attempts = int(item.get("attempts") or 0)
+    if str(item.get("delivery") or "") != "retry" or attempts <= 0:
+        return 0.0
+    delay = backoff_for_attempt(attempts)
+    last = _parse_stored_at(item.get("last_attempt_at"))
+    if last is None:
+        return delay
+    elapsed = (now if now is not None else time.time()) - last
+    return max(0.0, delay - elapsed)
 
 
 class VoicemailService:
@@ -664,8 +750,10 @@ class VoicemailService:
         if result.status in (200, 201) and result.body.get("ok"):
             call_id = str(result.body.get("call_id") or "")
             delivery = result.body.get("delivery")
-            if call_id and delivery in ("pending", "retry", None) and deliver_enabled():
-                self.enqueue(call_id)
+            if call_id and deliver_enabled():
+                item = self.store.get(call_id) or {}
+                if delivery_needs_retry(item) or delivery in ("pending", "retry", None):
+                    self.enqueue(call_id)
         return result
 
     def enqueue(self, call_id: str) -> None:
@@ -692,8 +780,11 @@ class VoicemailService:
             return
         for item in self.store.list_pending():
             call_id = str(item.get("call_id") or "")
-            if call_id:
-                self.enqueue(call_id)
+            if not call_id:
+                continue
+            if item.get("delivery") == "failed":
+                self.store.mark(call_id, delivery="retry", failure_kind="temporary")
+            self.enqueue(call_id)
 
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
@@ -729,13 +820,15 @@ class VoicemailService:
                 self.store.cleanup()
                 for item in self.store.list_pending():
                     pending_id = str(item.get("call_id") or "")
-                    if pending_id:
-                        self.enqueue(pending_id)
+                    if not pending_id:
+                        continue
+                    if item.get("delivery") == "failed":
+                        self.store.mark(pending_id, delivery="retry", failure_kind="temporary")
+                    self.enqueue(pending_id)
                 continue
             item = self.store.get(call_id) or {}
-            attempts = int(item.get("attempts") or 0)
-            if item.get("delivery") == "retry" and attempts > 0:
-                delay = backoff_for_attempt(attempts)
+            delay = retry_delay_remaining(item)
+            if delay > 0:
                 LOG.info("voicemail retry wait call_id=%s delay=%.1fs", call_id, delay)
                 await asyncio.sleep(delay)
             result = await deliver_one(self.store, call_id, runner=self._runner)

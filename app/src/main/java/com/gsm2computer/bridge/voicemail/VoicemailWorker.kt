@@ -31,6 +31,7 @@ object VoicemailWorker {
         val app = context.applicationContext
         worker = thread(name = "voicemail-upload") {
             val queue = queueFor(app)
+            queue.recoverInterruptedRecordings()
             queue.cleanup()
             while (running.get()) {
                 try {

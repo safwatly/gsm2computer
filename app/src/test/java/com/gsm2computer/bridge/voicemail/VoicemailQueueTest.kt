@@ -59,6 +59,52 @@ class VoicemailQueueTest {
     }
 
     @Test
+    fun leftoverRecordingBecomesPendingOnStartup() {
+        val root = Files.createTempDirectory("vm-leftover").toFile()
+        val queue = VoicemailQueue(root, retentionDays = 30, clock = { 5_000L })
+        queue.prepare("killed-call", startedAtMs = 5_000L, number = "+1555", deviceId = "moto")
+        val wav = File(queue.callDir("killed-call"), VoicemailQueue.WAV_NAME)
+        wav.writeBytes(ByteArray(44) + ByteArray(3200))
+        VoicemailQueue.endRecording("killed-call")
+
+        assertTrue(queue.listDue(5_000L).isEmpty())
+        val recovered = queue.recoverInterruptedRecordings()
+        assertEquals(listOf("killed-call"), recovered)
+        val meta = queue.listAll().single()
+        assertEquals(VoicemailMeta.STATUS_PENDING, meta.status)
+        assertEquals(1, queue.listDue(5_000L).size)
+        val header = ByteArray(4)
+        wav.inputStream().use { input -> input.read(header) }
+        assertEquals("RIFF", String(header))
+    }
+
+    @Test
+    fun activeRecordingIsNotRecoveredOrUploaded() {
+        val root = Files.createTempDirectory("vm-active").toFile()
+        val queue = VoicemailQueue(root, retentionDays = 30, clock = { 6_000L })
+        queue.prepare("live-call", startedAtMs = 6_000L, number = "", deviceId = "moto")
+        val wav = File(queue.callDir("live-call"), VoicemailQueue.WAV_NAME)
+        wav.writeBytes(ByteArray(64))
+
+        val recovered = queue.recoverInterruptedRecordings()
+        assertTrue(recovered.isEmpty())
+        assertEquals(VoicemailMeta.STATUS_RECORDING, queue.listAll().single().status)
+        assertTrue(queue.listDue(6_000L).isEmpty())
+        VoicemailQueue.endRecording("live-call")
+    }
+
+    @Test
+    fun callIdsAreUniqueWithinTheSameSecond() {
+        val started = 1_704_067_200_000L
+        val first = VoicemailQueue.newCallId(started, nonce = "00aa")
+        val second = VoicemailQueue.newCallId(started, nonce = "00bb")
+        assertTrue(first.matches(Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")))
+        assertTrue(second.matches(Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")))
+        assertFalse(first == second)
+        assertTrue(first.startsWith("vm-"))
+    }
+
+    @Test
     fun backoffGrowsAndCaps() {
         assertEquals(0L, VoicemailRetry.delayMs(0))
         assertEquals(2_000L, VoicemailRetry.delayMs(1))

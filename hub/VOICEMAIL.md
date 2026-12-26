@@ -28,6 +28,11 @@ grokcdp attach cup /path/to/recording.opus --text 'Phone voicemail recording …
 ```
 
 The caption tells the bot this is a recorded call and to reply by SMS.
+Attach failures retry with capped exponential backoff until the recording
+ages out of retention. That includes live voice busy, lock busy, CDP down,
+a missing `grokcdp` binary, and an outdated CLI without `attach`. A missing
+or unreadable stored file is permanent. Hub startup requeues pending, retry,
+and temporary failed deliveries, and leaves delivered clips alone.
 
 | var | default |
 | --- | --- |

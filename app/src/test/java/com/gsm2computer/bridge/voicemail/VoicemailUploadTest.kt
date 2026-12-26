@@ -45,6 +45,18 @@ class VoicemailUploadTest {
     }
 
     @Test
+    fun partialWavHeaderIsRepairedAfterCrash() {
+        val dir = Files.createTempDirectory("vm-partial").toFile()
+        val wav = File(dir, "caller.wav")
+        wav.writeBytes(ByteArray(44) + ByteArray(16000 * 2))
+        assertTrue(WavReader.repairPartialHeader(wav, sampleRate = 16000))
+        val pcm = WavReader.readPcm(wav)
+        assertEquals(16000, pcm.sampleRate)
+        assertEquals(16000 * 2, pcm.pcm.size)
+        assertEquals(1L, WavReader.durationSec(wav))
+    }
+
+    @Test
     fun sha256IsStable() {
         val file = File.createTempFile("vm-hash", ".bin")
         file.writeBytes(byteArrayOf(9, 8, 7))

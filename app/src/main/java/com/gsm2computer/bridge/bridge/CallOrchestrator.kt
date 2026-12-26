@@ -23,10 +23,6 @@ import com.gsm2computer.bridge.voicemail.VoicemailRecorder
 import com.gsm2computer.bridge.voicemail.VoicemailWorker
 import com.gsm2computer.bridge.voicemail.WavReader
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import java.util.TimeZone
 
 /**
  * Bridges GSM call audio to a remote hub over WebSocket ([MediaTransport]).
@@ -318,10 +314,7 @@ class CallOrchestrator(
             }
         }
         val started = System.currentTimeMillis()
-        val stamp = SimpleDateFormat("yyyyMMdd'T'HHmmss'Z'", Locale.US).apply {
-            timeZone = TimeZone.getTimeZone("UTC")
-        }.format(Date(started))
-        val callId = VoicemailQueue.sanitize("vm-$stamp")
+        val callId = VoicemailQueue.newCallId(started)
         val queue = VoicemailWorker.queueFor(context)
         val dir = queue.prepare(
             callId,
@@ -337,7 +330,7 @@ class CallOrchestrator(
         voicemailStartedAtMs = started
         voicemailWav = wav
         if (bridgeState == BridgeState.IDLE || bridgeState == BridgeState.TEARING_DOWN) {
-            recorder.stop()
+            finishVoicemail()
             return
         }
         bridgeState = BridgeState.BRIDGED
@@ -371,6 +364,8 @@ class CallOrchestrator(
                 listener?.onStreamStats("Voicemail queued $callId ${duration}s")
             } catch (e: Exception) {
                 Log.e(TAG, "voicemail finish failed: ${e.message}")
+            } finally {
+                VoicemailQueue.endRecording(callId)
             }
         }, "Voicemail-Finish").start()
     }
