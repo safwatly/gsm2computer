@@ -661,6 +661,11 @@ def _env_flag(name: str, default: bool) -> bool:
     return str(raw).strip().lower() not in ("0", "false", "no", "off")
 
 
+def downlink_send_enabled() -> bool:
+    """False when GSM2COMPUTER_DISABLE_DOWNLINK is set. Read at send time."""
+    return not _env_flag("GSM2COMPUTER_DISABLE_DOWNLINK", False)
+
+
 # A device call waits this long for an in-flight Talk URL heal to finish or
 # abort, then is admitted anyway. The heal must not 503 the socket.
 HEAL_ADMISSION_WAIT_S = 0.75
@@ -790,6 +795,9 @@ def session_description(
             },
             "talk": talk,
             "e2e": e2e,
+            # False when the hub is not sending response.output_audio.delta.
+            # Old phones ignore unknown session fields.
+            "downlink": downlink_send_enabled(),
         },
     }
 
@@ -1046,6 +1054,7 @@ class PipewireBridge:
         snap["dl_dropped_oldest"] = getattr(self, "dl_dropped_oldest", 0)
         snap["dl_queued"] = len(getattr(self, "_dl_q", ()))
         snap["dl_max_age_s"] = round(getattr(self, "dl_max_age_s", 0.0), 2)
+        snap["downlink_send"] = downlink_send_enabled()
         q = self._uplink_q
         snap["uplink_queued"] = q.qsize() if q is not None else 0
         kq = self.kernel_queue.snapshot()
@@ -1104,6 +1113,9 @@ class PipewireBridge:
 
     def _take_test_tone_frame(self) -> Optional[bytes]:
         """Next 20 ms of the debug tone. None when the flag is off or the 2 s is done."""
+        if not downlink_send_enabled():
+            self._test_tone_done = True
+            return None
         if self._test_tone_done:
             return None
         frame_bytes = (TEST_TONE_RATE // 50) * 2
@@ -1146,6 +1158,11 @@ class PipewireBridge:
         # 20 ms of stereo s16le at the PipeWire bus rate.
         read_size = self.rate // 50 * 2 * 2
         nonzero = 0
+        if not downlink_send_enabled():
+            LOG.info(
+                "downlink send disabled (GSM2COMPUTER_DISABLE_DOWNLINK); "
+                "recording assistant audio, not sending WS frames"
+            )
         while not self._closed:
             try:
                 chunk = await self._record.stdout.readexactly(read_size)
@@ -1172,6 +1189,20 @@ class PipewireBridge:
                     self._out_writer = None
                 if self.tap:
                     self.tap.write_s16("gsm-downlink-8k-mono", mono_pcm, self.rate, 1)
+                continue
+            if not downlink_send_enabled():
+                # Keep recording the assistant bus. Do not encode, queue, or
+                # run the downlink stall/dead watchdogs: those watch WS sends.
+                if self.tap:
+                    self.tap.write_s16("gsm-downlink-8k-mono", mono_pcm, self.rate, 1)
+                out_rate = self.client_out_rate
+                if out_rate != self._out_dst_rate:
+                    self._out_ratecv = None
+                    self._out_dst_rate = out_rate
+                payload_pcm, self._out_ratecv = _resample_pcm(
+                    mono_pcm, self.rate, out_rate, self._out_ratecv
+                )
+                self.note_phone_downlink(payload_pcm, out_rate)
                 continue
             tone_pcm = self._take_test_tone_frame()
             if tone_pcm is not None:
@@ -2481,6 +2512,7 @@ async def handle_websocket(
             e2e=e2e,
         )
         if tap is not None:
+            tap.meta["downlink_send"] = downlink_send_enabled()
             # Known before the MP3 mix. call_ended must not wait on last_call_tap.
             open_call_tap = {"id": tap.call_id, "dir": str(tap.dir), "meta": dict(tap.meta)}
         if loopback:
@@ -2755,7 +2787,8 @@ async def handle_websocket(
                             "rate": _as_rate(rate, bridge.client_in_rate),
                             "channels": {"l": energy, "r": energy},
                         }
-                        await ws_send_text(writer, json.dumps(echo))
+                        if downlink_send_enabled():
+                            await ws_send_text(writer, json.dumps(echo))
                     elif OPENCLAW_TALK_MODE == "relay" and openclaw_bridge is not None:
                         openclaw_bridge.feed_gsm_ulaw(bridge.to_ulaw_8k(audio, fmt, rate))
             elif etype == "client.ping":
@@ -3003,6 +3036,7 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                 "openclaw_talk": OPENCLAW_TALK_MODE,
                 "entrances": [item.describe() for item in _active_entrances],
                 "auto_mode": AUTO_MODE_ON_CALL or None,
+                "downlink": downlink_send_enabled(),
                 "call": live_call.snapshot(),
             }
             if GROKBOT_ON_CALL:
@@ -3246,12 +3280,13 @@ async def main() -> None:
     )
     LOG.info(
         "listening on %s (sink=%s auto_mode=%s openclaw_talk=%s grokbot=%s "
-        "call_watchdog=ws_idle=%s uplink_idle=%s max=%s relink_grace=%s)",
+        "downlink=%s call_watchdog=ws_idle=%s uplink_idle=%s max=%s relink_grace=%s)",
         described,
         GSM_SINK,
         AUTO_MODE_ON_CALL or "off",
         OPENCLAW_TALK_MODE,
         GROKBOT_ON_CALL,
+        "on" if downlink_send_enabled() else "off",
         CALL_WATCHDOG.ws_idle_s,
         CALL_WATCHDOG.uplink_idle_s,
         CALL_WATCHDOG.max_s,
