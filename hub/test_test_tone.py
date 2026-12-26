@@ -100,6 +100,7 @@ class TestToneTests(unittest.IsolatedAsyncioTestCase):
         try:
             with patch.dict(os.environ, env, clear=False):
                 os.environ.pop("GSM2COMPUTER_TEST_TONE", None)
+                os.environ.pop("GSM2COMPUTER_DISABLE_DOWNLINK", None)
                 if flag is not None:
                     os.environ["GSM2COMPUTER_TEST_TONE"] = flag
                 await bridge._pump_out()

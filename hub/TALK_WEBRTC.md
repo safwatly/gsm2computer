@@ -72,7 +72,16 @@ clear the lock while orphans are still running.
 | `GSM2COMPUTER_CALL_MAX_S` | `2700` (45 min) | hard cap from slot claim; disable with `0` |
 | `GSM2COMPUTER_CALL_PING_S` | `20` | hub-initiated WS ping after the call is established |
 
-`GET /health` includes `call` (`busy`, `age_s`, `last_ws_s`, `last_uplink_s`).
+`GET /health` includes `call` (`busy`, `age_s`, `last_ws_s`, `last_uplink_s`)
+and `downlink` (`true` unless `GSM2COMPUTER_DISABLE_DOWNLINK` is set).
+
+### Disable downlink send
+
+`GSM2COMPUTER_DISABLE_DOWNLINK` defaults to off. Set it to `1` to stop the
+hub sending `response.output_audio.delta` (and the debug test tone) to the
+phone. Uplink, Talk playback into PipeWire, taps, ping/pong, and session
+close stay on. Downlink stall/dead watchdogs skip because they watch those
+WS writes. See [ops/README.md](ops/README.md).
 
 ### Outbound alert webhook (optional)
 

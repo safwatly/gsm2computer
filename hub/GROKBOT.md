@@ -189,6 +189,7 @@ that pointer from the bundle `hub/portal/dist/index.html` loads.
 | GSM2COMPUTER_GROKBOT_TRANSCRIPT_SLACK_S | 30 (only after hangup; no pre-call match, and no match without a start time) |
 | GSM2COMPUTER_GROKBOT_TRANSCRIPT_FOLLOWUP_S | 25 (how long the call_ended process waits before posting call_transcript) |
 | GSM2COMPUTER_CALL_RECORD_KEEP | 20 call directories, including the downlink and transcript |
+| GSM2COMPUTER_DISABLE_DOWNLINK | off. `1` stops WS downlink frames (and the test tone). Uplink, taps, and assistant playback stay on. `/health` and `session.updated` report `downlink: false`. |
 
 ## Deploy / rollback (only while /health idle)
 
