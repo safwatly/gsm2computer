@@ -56,12 +56,12 @@ class BuildConfigTest {
     }
 
     @Test
-    fun versionCode356KeepsThe331Through355Lineage() {
-        assertTrue(gradleScript.contains("versionCode = 356"))
-        assertTrue(gradleScript.contains("versionName = \"0.2.17\""))
+    fun versionCode357KeepsThe331Through356Lineage() {
+        assertTrue(gradleScript.contains("versionCode = 357"))
+        assertTrue(gradleScript.contains("versionName = \"0.2.18\""))
         assertTrue(
-            "the 331–354 lineage must stay in the version comment",
-            gradleScript.contains("331–354") || gradleScript.contains("331-354"),
+            "the 331–355 lineage must stay in the version comment",
+            gradleScript.contains("331–355") || gradleScript.contains("331-355"),
         )
     }
 

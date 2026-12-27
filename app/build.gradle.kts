@@ -38,13 +38,15 @@ android {
         applicationId = "com.gsm2computer.bridge"
         minSdk = 26
         targetSdk = 34
-        // versionCode 356 (after 331–355): opt-in voicemail mode records the
-        // caller locally, compresses to Opus when the encoder exists, and
-        // uploads to POST /voicemail with retry. Live WebSocket bridging stays
-        // the default when the checkbox is off. versionCode 355 (after 331–354)
-        // raced the public and Tailscale hub sockets.
-        versionCode = 356
-        versionName = "0.2.17"
+        // versionCode 357 (after 331–356): voicemail-upload treats kick/stop
+        // interrupts as wakeups so an InterruptedException cannot kill the
+        // bridge. versionCode 356 (after 331–355): opt-in voicemail mode
+        // records the caller locally, compresses to Opus when the encoder
+        // exists, and uploads to POST /voicemail with retry. Live WebSocket
+        // bridging stays the default when the checkbox is off. versionCode 355
+        // (after 331–354) raced the public and Tailscale hub sockets.
+        versionCode = 357
+        versionName = "0.2.18"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
