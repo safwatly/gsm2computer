@@ -12,9 +12,16 @@ import kotlin.concurrent.thread
  * Background retry loop: upload pending voicemails with exponential backoff
  * whenever a network is available. Survives process restarts because the
  * queue is on disk.
+ *
+ * [kick] interrupts the worker so a new recording does not wait out the idle
+ * sleep. That interrupt must stay inside this thread: an uncaught
+ * [InterruptedException] on `voicemail-upload` kills the whole bridge process.
  */
 object VoicemailWorker {
     private const val TAG = "VoicemailWorker"
+    internal const val IDLE_WAIT_MS = 5_000L
+    internal const val IDLE_SLICE_MS = 250L
+
     private val running = AtomicBoolean(false)
     @Volatile private var worker: Thread? = null
 
@@ -29,28 +36,16 @@ object VoicemailWorker {
             return
         }
         val app = context.applicationContext
-        worker = thread(name = "voicemail-upload") {
-            val queue = queueFor(app)
-            queue.recoverInterruptedRecordings()
-            queue.cleanup()
-            while (running.get()) {
-                try {
-                    drainOnce(app, queue)
-                } catch (e: Exception) {
-                    Log.w(TAG, "drain: ${e.message}")
-                }
-                var waited = 0
-                while (running.get() && waited < 5_000) {
-                    Thread.sleep(250)
-                    waited += 250
-                }
-            }
-        }
+        val thread = Thread({ runLoop(app) }, "voicemail-upload")
+        worker = thread
+        thread.start()
     }
 
     fun stop() {
         running.set(false)
+        val current = worker
         worker = null
+        current?.interrupt()
     }
 
     fun kick() {
@@ -72,7 +67,11 @@ object VoicemailWorker {
         queue.cleanup()
         start(context)
         thread(name = "voicemail-upload-now") {
-            drainOnce(context.applicationContext, queue)
+            try {
+                drainOnce(context.applicationContext, queue)
+            } catch (e: Exception) {
+                Log.w(TAG, "immediate drain: ${e.message}")
+            }
         }
     }
 
@@ -94,5 +93,55 @@ object VoicemailWorker {
         val network = cm.activeNetwork ?: return false
         val caps = cm.getNetworkCapabilities(network) ?: return false
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    /**
+     * Sleep until [IDLE_WAIT_MS], [stop], or [kick]. An interrupt is a wakeup,
+     * not a crash: the caller re-checks [running] and drains again.
+     */
+    internal fun waitForNextDrain(
+        isRunning: () -> Boolean = { running.get() },
+        totalMs: Long = IDLE_WAIT_MS,
+        sliceMs: Long = IDLE_SLICE_MS,
+        sleeper: (Long) -> Unit = { delay -> Thread.sleep(delay) },
+    ) {
+        var waited = 0L
+        while (isRunning() && waited < totalMs) {
+            try {
+                sleeper(sliceMs)
+            } catch (_: InterruptedException) {
+                return
+            }
+            waited += sliceMs
+        }
+    }
+
+    private fun runLoop(app: Context) {
+        val self = Thread.currentThread()
+        try {
+            val queue = queueFor(app)
+            try {
+                queue.recoverInterruptedRecordings()
+                queue.cleanup()
+            } catch (e: Exception) {
+                Log.w(TAG, "startup recover: ${e.message}")
+            }
+            while (running.get() && worker === self) {
+                try {
+                    drainOnce(app, queue)
+                } catch (e: Exception) {
+                    Log.w(TAG, "drain: ${e.message}")
+                }
+                if (!running.get() || worker !== self) break
+                waitForNextDrain()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "worker: ${e.message}")
+        } finally {
+            if (worker === self) {
+                running.set(false)
+                worker = null
+            }
+        }
     }
 }
